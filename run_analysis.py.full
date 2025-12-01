@@ -1,0 +1,245 @@
+import os
+import time
+import json
+import decimal
+import mysql.connector
+from openai import OpenAI
+
+# ----------------------------------------------
+# CONFIG
+# ----------------------------------------------
+
+# Set this in your environment for safety:
+# export OPENAI_API_KEY="sk-..."
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "YOUR_OPENAI_API_KEY")
+
+# "high"  -> better quality (gpt-4.1)
+# "cheap" -> faster/cheaper (gpt-4.1-mini or gpt-4o-mini depending on account)
+QUALITY_MODE = "high"  # change to "cheap" if you like
+
+MODEL_MAP = {
+    "high":  "gpt-4.1",
+    "cheap": "gpt-4.1-mini"  # or "gpt-4o-mini" if that's what you have
+}
+
+MODEL_NAME = MODEL_MAP[QUALITY_MODE]
+
+DB_CONFIG = {
+    "host": "localhost",
+    "user": "root",
+    "password": "YOUR_DB_PASS",
+    "database": "your_database_name",
+}
+
+BATCH_LIMIT = 10  # how many videos to process in one run
+
+
+# ----------------------------------------------
+# DB CONNECTION
+# ----------------------------------------------
+
+db = mysql.connector.connect(**DB_CONFIG)
+cursor = db.cursor(dictionary=True)
+
+client = OpenAI(api_key=OPENAI_API_KEY)
+
+
+# ----------------------------------------------
+# FETCH TRANSCRIPTS WITHOUT ANALYSIS
+# ----------------------------------------------
+
+def get_pending_transcripts(limit=BATCH_LIMIT):
+    """
+    Returns transcripts that do NOT yet have an analysis_results entry.
+    """
+    cursor.execute("""
+        SELECT t.video_id, t.transcript
+        FROM transcripts t
+        LEFT JOIN analysis_results a ON t.video_id = a.video_id
+        WHERE a.video_id IS NULL
+        LIMIT %s
+    """, (limit,))
+    return cursor.fetchall()
+
+
+# ----------------------------------------------
+# CALL OPENAI FOR ANALYSIS
+# ----------------------------------------------
+
+def analyze_transcript_with_openai(video_id, transcript):
+    """
+    Sends transcript to OpenAI and returns parsed JSON.
+    We ask the model to strictly output JSON and use `response_format`.
+    """
+
+    # Optional: truncate super-long transcripts for safety
+    if len(transcript) > 15000:
+        transcript = transcript[:15000] + " ... [TRUNCATED FOR ANALYSIS]"
+
+    system_prompt = (
+        "You are an expert media analyst. "
+        "You analyze YouTube video transcripts and return structured JSON only."
+    )
+
+    user_prompt = f"""
+Analyze the following YouTube video transcript.
+
+Transcript:
+\"\"\"{transcript}\"\"\"
+
+Return a JSON object with EXACTLY these fields:
+
+- sentiment: one of ["very_negative", "negative", "neutral", "positive", "very_positive"]
+- sentiment_score: a number between -1.0 and 1.0 (negative = negative sentiment)
+- summary: a concise 3–6 sentence summary of the video
+- topics: an array of 3–10 key topics (strings)
+- entities: an array of objects with:
+    - name (string)
+    - type (one of ["person", "organization", "brand", "location", "other"])
+- political_alignment: an object with:
+    - scale: number between -1.0 and 1.0
+      (where -1.0 = strongly left-leaning, 0 = centrist/non-political, 1.0 = strongly right-leaning)
+    - label: a short label string, e.g. "left", "centre-left", "centre", "centre-right", "right", "non-political"
+    - explanation: 1–3 sentences explaining why
+- bias: an object with:
+    - score: number between 0.0 and 1.0 (0 = very balanced, 1 = highly biased)
+    - label: short label string, e.g. "balanced", "somewhat biased", "highly biased"
+    - explanation: 1–3 sentences describing any bias patterns
+- risk: an object with:
+    - overall: number between 0.0 and 1.0 indicating content risk
+      (0 = safe, 1 = very high risk for brand safety / misinformation / extremism)
+    - categories: array of strings (e.g. ["politics", "hate_speech", "misinformation", "violence", "safe"])
+    - reasons: 1–3 sentences explaining the risk level
+
+Output ONLY a JSON object, with no markdown, no surrounding text.
+"""
+
+    try:
+        response = client.chat.completions.create(
+            model=MODEL_NAME,
+            response_format={"type": "json_object"},
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        )
+
+        content = response.choices[0].message.content
+        data = json.loads(content)
+        return data, content  # parsed JSON + raw text
+
+    except Exception as e:
+        print(f"[ERROR] OpenAI analysis failed for {video_id}: {e}")
+        return None, None
+
+
+# ----------------------------------------------
+# SAVE RESULTS TO DB
+# ----------------------------------------------
+
+def save_analysis_result(video_id, model_name, result_obj, raw_json_text):
+    """
+    Saves the analysis into analysis_results.
+    Expects result_obj to match the schema we requested from the model.
+    """
+
+    # Safely extract fields with defaults
+    sentiment = result_obj.get("sentiment")
+    sentiment_score = result_obj.get("sentiment_score")
+    topics = result_obj.get("topics", [])
+    entities = result_obj.get("entities", [])
+    political_alignment = result_obj.get("political_alignment", {})
+    bias = result_obj.get("bias", {})
+    risk = result_obj.get("risk", {})
+    summary = result_obj.get("summary", "")
+
+    # Convert Python types to JSON strings where needed
+    topics_json = json.dumps(topics, ensure_ascii=False)
+    entities_json = json.dumps(entities, ensure_ascii=False)
+    political_json = json.dumps(political_alignment, ensure_ascii=False)
+    bias_json = json.dumps(bias, ensure_ascii=False)
+    risk_json = json.dumps(risk, ensure_ascii=False)
+
+    cursor.execute("""
+        INSERT INTO analysis_results
+            (video_id, model, sentiment, sentiment_score, topics, entities,
+             political_alignment, bias, risk, summary, raw_json)
+        VALUES
+            (%s, %s, %s, %s, CAST(%s AS JSON), CAST(%s AS JSON),
+             CAST(%s AS JSON), CAST(%s AS JSON), CAST(%s AS JSON), %s, %s)
+        ON DUPLICATE KEY UPDATE
+            model = VALUES(model),
+            sentiment = VALUES(sentiment),
+            sentiment_score = VALUES(sentiment_score),
+            topics = VALUES(topics),
+            entities = VALUES(entities),
+            political_alignment = VALUES(political_alignment),
+            bias = VALUES(bias),
+            risk = VALUES(risk),
+            summary = VALUES(summary),
+            raw_json = VALUES(raw_json)
+    """, (
+        video_id,
+        model_name,
+        sentiment,
+        float(sentiment_score) if sentiment_score is not None else None,
+        topics_json,
+        entities_json,
+        political_json,
+        bias_json,
+        risk_json,
+        summary,
+        raw_json_text,
+    ))
+    db.commit()
+
+
+# ----------------------------------------------
+# MAIN LOOP
+# ----------------------------------------------
+
+def run_analysis():
+    """
+    Fetch pending transcripts, send to OpenAI, store analysis.
+    Designed to be safe + resumable: if it crashes, you can rerun.
+    """
+
+    pending = get_pending_transcripts(limit=BATCH_LIMIT)
+    count = len(pending)
+    if count == 0:
+        print("No pending transcripts to analyze.")
+        return
+
+    print(f"Found {count} pending transcripts… using model: {MODEL_NAME}")
+
+    for idx, item in enumerate(pending, start=1):
+        video_id = item["video_id"]
+        transcript = item["transcript"]
+
+        print(f"\n[{idx}/{count}] Analyzing video_id={video_id}…")
+
+        result_obj, raw_json_text = analyze_transcript_with_openai(video_id, transcript)
+
+        if result_obj is None:
+            print(f"  ✗ Skipped {video_id} due to error.")
+            continue
+
+        save_analysis_result(video_id, MODEL_NAME, result_obj, raw_json_text)
+        print(f"  ✓ Saved analysis for {video_id}")
+
+        # gentle delay to avoid hammering the API
+        time.sleep(1)
+
+
+# ----------------------------------------------
+# ENTRY POINT
+# ----------------------------------------------
+
+if __name__ == "__main__":
+    try:
+        run_analysis()
+    finally:
+        cursor.close()
+        db.close()
+    print("\nAll done.")
+
